@@ -1,0 +1,94 @@
+import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
+import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY } from './supabase-config.js';
+
+const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
+const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
+let products = [], cart = JSON.parse(localStorage.getItem('nura_cart') || '[]'), orders = [], settings = { whatsapp: '', deliveryFee: null }, filter = 'all', lang = 'ar', adminSession = null;
+const cats = { skincare:'العناية بالبشرة', baby:'الأم والطفل', medical:'مستلزمات طبية', personal:'العناية الشخصية', wellness:'الصحة والعافية' };
+const statusMap = { new:'جديد', preparing:'قيد التجهيز', ready:'جاهز للتوصيل', out_for_delivery:'خرج للتوصيل', delivered:'تم التسليم', cancelled:'ملغي' };
+const reverseStatus = Object.fromEntries(Object.entries(statusMap).map(([k,v]) => [v,k]));
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const money = n => `${Number(n || 0).toFixed(2)} JOD`;
+function saveCart(){ localStorage.setItem('nura_cart', JSON.stringify(cart)); }
+function productFromDb(p){ return { id:p.id, name:lang==='en'?(p.name_en||p.name_ar):p.name_ar, name_ar:p.name_ar, name_en:p.name_en, cat:p.category, price:Number(p.price_jod), image:p.image_url||'', stock:Number(p.stock), active:p.is_active }; }
+async function loadPublicSettings(){
+  const {data,error}=await supabase.from('store_settings').select('value').eq('key','checkout').maybeSingle();
+  if(!error && data?.value){settings.whatsapp=data.value.whatsapp||'';settings.deliveryFee=data.value.delivery_fee_confirmed?Number(data.value.delivery_fee_jod):null;}
+}
+async function loadProducts(){
+  const {data,error}=await supabase.from('products').select('id,name_ar,name_en,category,price_jod,image_url,stock,is_active').eq('is_active',true).order('created_at',{ascending:false});
+  if(error){ console.error(error); $('#productGrid').innerHTML='<div class="empty-products"><b>تعذر تحميل المنتجات حالياً</b><p>تحقق من إعداد قاعدة البيانات وسياسات الوصول.</p></div>'; return; }
+  products=data.map(productFromDb); syncCartPrices(); renderProducts(); renderCart();
+}
+function syncCartPrices(){ cart=cart.map(c=>{const p=products.find(x=>x.id===c.id);return p?{...c,name:p.name,price:p.price,stock:p.stock}:c;}).filter(c=>products.some(p=>p.id===c.id)); saveCart(); }
+function renderProducts(){
+  const list=products.filter(p=>(filter==='all'||p.cat===filter)&&p.stock>0);
+  $('#productGrid').innerHTML=list.length?list.map(p=>`<article class="product"><div class="product-art">${p.image?`<img src="${esc(p.image)}" alt="${esc(p.name)}">`:'✿'}</div><small>${cats[p.cat]||''}</small><h3>${esc(p.name)}</h3><div class="price">${money(p.price)}</div><button class="add" data-add="${p.id}">أضف إلى السلة +</button></article>`).join(''):`<div class="empty-products"><div style="font-size:30px;margin-bottom:10px">✿</div><b>${products.length?'لا توجد منتجات متاحة في هذا القسم':'قريباً نضيف منتجاتنا'}</b><p>ستظهر المنتجات هنا بعد إضافتها من لوحة إدارة NURA.</p></div>`;
+}
+function renderCart(){
+  const count=cart.reduce((a,x)=>a+x.qty,0), total=cart.reduce((a,x)=>a+x.price*x.qty,0);
+  $('#cartCount').textContent=count; $('#cartTotal').textContent=money(total);
+  $('#cartItems').innerHTML=cart.length?cart.map(x=>`<div class="cart-line"><div><b>${esc(x.name)}</b><div>${x.qty} × ${money(x.price)}</div></div><button data-remove="${x.id}">حذف</button></div>`).join(''):'<p class="empty">سلتك فارغة حالياً</p>';
+}
+function renderAdmin(){
+  $('#adminProducts').innerHTML=products.length?products.map(p=>`<div class="admin-item"><span>${esc(p.name)} · ${Number(p.price).toFixed(2)} د.أ · المخزون: ${p.stock}</span><button data-delete="${p.id}">حذف</button></div>`).join(''):'<p class="empty">لا توجد منتجات مضافة بعد</p>';
+  $('#adminOrders').innerHTML=orders.length?orders.map(o=>`<div class="admin-item order-item"><div><b>#${o.order_number} · ${esc(o.customer_name)}</b><small>${esc(o.phone)} · ${esc(o.city)} · ${esc(o.area)} · ${Number(o.total_jod).toFixed(2)} د.أ</small><small>${(o.items||[]).map(i=>esc(i.product_name)+' × '+i.quantity).join('، ')}</small><small>الدفع: ${o.payment_method==='cod'?'عند الاستلام':'إلكتروني مطلوب'} — ${o.payment_status==='paid'?'مدفوع':o.payment_status==='pending'?'بانتظار بوابة الدفع':'غير محصل'}</small><small>الحالة: ${statusMap[o.order_status]||o.order_status}</small></div><select data-status="${o.id}">${Object.entries(statusMap).map(([k,v])=>`<option value="${k}" ${o.order_status===k?'selected':''}>${v}</option>`).join('')}</select></div>`).join(''):'<p class="empty">لا توجد طلبات بعد</p>';
+  $('#storeWhatsapp').value=settings.whatsapp||''; $('#deliveryFee').value=settings.deliveryFee??'';
+}
+function openDrawer(id){$('#overlay').classList.add('show');$(id).classList.add('open')}
+function closeAll(){$('#overlay').classList.remove('show');$$('.drawer').forEach(x=>x.classList.remove('open'));$('#checkoutModal').classList.remove('show')}
+function showAdminState(session){
+  adminSession=session; const logged=!!session;
+  $('#adminLogin').hidden=logged; $('#adminLogout').hidden=!logged; $('#adminWorkspace').hidden=!logged;
+  $('#adminNotice').textContent=logged?'تم تسجيل الدخول. صلاحيات قاعدة البيانات ستتحقق من دور المدير.':'سجّل الدخول بحساب المدير المصرّح به.';
+}
+async function loadAdminData(){
+  const {data:roleData,error:roleError}=await supabase.rpc('is_nura_admin');
+  if(roleError||roleData!==true){ showAdminState(null); alert('هذا الحساب لا يملك صلاحية مدير NURA. يجب ضبط app_metadata.role = admin في Supabase.'); return; }
+  const [{data:os,error:oe},{data:items,error:ie},{data:ps,error:pe},{data:ss}] = await Promise.all([
+    supabase.from('orders').select('*').order('created_at',{ascending:false}),
+    supabase.from('order_items').select('*'),
+    supabase.from('products').select('id,name_ar,name_en,category,price_jod,image_url,stock,is_active').order('created_at',{ascending:false}),
+    supabase.from('store_settings').select('key,value')
+  ]);
+  if(oe||ie||pe){alert('تعذر تحميل بيانات الإدارة. راجع سياسات RLS ومخطط قاعدة البيانات.');console.error(oe,ie,pe);return;}
+  orders=(os||[]).map(o=>({...o,items:(items||[]).filter(i=>i.order_id===o.id)}));
+  products=(ps||[]).filter(p=>p.is_active).map(productFromDb);
+  const checkout=(ss||[]).find(x=>x.key==='checkout')?.value||{}; settings.deliveryFee=checkout.delivery_fee_confirmed?Number(checkout.delivery_fee_jod):null; settings.whatsapp=checkout.whatsapp||'';
+  renderAdmin(); renderProducts(); renderCart();
+}
+async function openAdmin(){openDrawer('#adminDrawer');const {data:{session}}=await supabase.auth.getSession();if(session){showAdminState(session);await loadAdminData()}else showAdminState(null)}
+$('#cartBtn').onclick=()=>{renderCart();openDrawer('#cartDrawer')}; $('#overlay').onclick=closeAll; $$('[data-close]').forEach(b=>b.onclick=closeAll);
+$('#productGrid').onclick=async e=>{const b=e.target.closest('[data-add]');if(!b)return;const p=products.find(x=>x.id===b.dataset.add);if(!p||p.stock<1)return;const line=cart.find(x=>x.id===p.id);if(line&&line.qty>=p.stock){alert('الكمية المطلوبة غير متوفرة');return}line?line.qty++:cart.push({...p,qty:1});saveCart();renderCart();b.textContent='تمت الإضافة ✓';setTimeout(()=>b.textContent='أضف إلى السلة +',900)};
+$('#cartItems').onclick=e=>{const b=e.target.closest('[data-remove]');if(!b)return;cart=cart.filter(x=>x.id!==b.dataset.remove);saveCart();renderCart()};
+$('#filters').onclick=e=>{const b=e.target.closest('[data-filter]');if(!b)return;filter=b.dataset.filter;$$('#filters button').forEach(x=>x.classList.toggle('active',x===b));renderProducts()};
+$$('.category').forEach(b=>b.onclick=()=>{$(`#filters button[data-filter="${b.dataset.cat}"]`).click();location.hash='products'});
+$('#productForm').onsubmit=async e=>{e.preventDefault();if(!adminSession)return;const payload={name_ar:$('#pName').value.trim(),category:$('#pCat').value,price_jod:Number($('#pPrice').value),image_url:$('#pImage').value.trim()||null,stock:Number($('#pStock').value),is_active:true};const {error}=await supabase.from('products').insert(payload);if(error){alert('لم تتم إضافة المنتج: '+error.message);return}e.target.reset();$('#pStock').value=0;await loadAdminData();};
+$('#adminProducts').onclick=async e=>{const b=e.target.closest('[data-delete]');if(!b||!adminSession)return;if(!confirm('حذف المنتج من المتجر؟'))return;const {error}=await supabase.from('products').update({is_active:false}).eq('id',b.dataset.delete);if(error){alert('تعذر حذف المنتج: '+error.message);return}await loadAdminData()};
+$('#adminOrders').onchange=async e=>{const s=e.target.closest('[data-status]');if(!s||!adminSession)return;const {error}=await supabase.from('orders').update({order_status:s.value,updated_at:new Date().toISOString()}).eq('id',s.dataset.status);if(error){alert('تعذر تحديث حالة الطلب: '+error.message);return}await loadAdminData()};
+$('#settingsForm').onsubmit=async e=>{e.preventDefault();if(!adminSession)return;settings.whatsapp=$('#storeWhatsapp').value.replace(/\D/g,'');const fee=$('#deliveryFee').value===''?0:Number($('#deliveryFee').value);const value={delivery_fee_jod:fee,delivery_fee_confirmed:$('#deliveryFee').value!=='',whatsapp:settings.whatsapp};const {error}=await supabase.from('store_settings').upsert({key:'checkout',value,updated_at:new Date().toISOString()});if(error){alert('تعذر حفظ الإعدادات: '+error.message);return}settings.deliveryFee=value.delivery_fee_confirmed?fee:null;alert('تم حفظ إعدادات التوصيل وواتساب في قاعدة البيانات.')};
+$('#checkoutBtn').onclick=()=>{if(!cart.length){alert('السلة فارغة');return}$('#checkoutModal').classList.add('show')};
+$('#checkoutForm').onsubmit=async e=>{
+  e.preventDefault();if(!cart.length){alert('السلة فارغة');return}
+  const btn=e.submitter; if(btn){btn.disabled=true;btn.textContent='جارٍ إرسال الطلب…'}
+  try{
+    const customerName=$('#buyerName').value.trim(), customerPhone=$('#buyerPhone').value.trim(), customerArea=$('#buyerArea').value.trim();
+    const items=cart.map(x=>({product_id:x.id,quantity:x.qty}));
+    const {data,error}=await supabase.rpc('place_nura_order',{p_customer_name:$('#buyerName').value.trim(),p_phone:$('#buyerPhone').value.trim(),p_city:$('#buyerCity').value,p_area:$('#buyerArea').value.trim(),p_address:$('#buyerAddress').value.trim(),p_payment_method:$('#buyerPayment').value,p_items:items,p_customer_note:null});
+    if(error)throw error;const order=Array.isArray(data)?data[0]:data;
+    cart=[];saveCart();renderCart();await loadProducts();closeAll();e.target.reset();
+    const msg=`طلب جديد من NURA%0Aرقم الطلب: ${order.order_number}%0Aالاسم: ${customerName}%0Aالهاتف: ${customerPhone}%0Aالمنطقة: ${customerArea}%0Aالمجموع: ${Number(order.total_jod).toFixed(2)} د.أ`;
+    alert($('#buyerPayment').value==='online'?'تم تسجيل الطلب. حالة الدفع معلّقة ولم يتم تحصيل أي مبلغ؛ يجب ربط بوابة دفع قبل تفعيل الدفع الإلكتروني.':'تم استلام طلبك بنجاح. سنتواصل معك لتأكيد التوصيل.');
+    if(settings.whatsapp)window.open('https://wa.me/'+settings.whatsapp+'?text='+msg,'_blank');
+  }catch(err){console.error(err);alert('لم يتم إرسال الطلب: '+(err.message||'خطأ غير معروف')+'\nتأكد من توفر المنتجات وحاول مجدداً.')}finally{if(btn){btn.disabled=false;btn.textContent='إرسال الطلب'}}
+};
+$('#exportOrders').onclick=()=>{const blob=new Blob([JSON.stringify(orders,null,2)],{type:'application/json'}),a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='nura-orders.json';a.click();URL.revokeObjectURL(a.href)};
+$('#adminLogin').onsubmit=async e=>{e.preventDefault();const {data,error}=await supabase.auth.signInWithPassword({email:$('#adminEmail').value.trim(),password:$('#adminPassword').value});if(error){alert('تعذر تسجيل الدخول: '+error.message);return}showAdminState(data.session);await loadAdminData()};
+$('#adminLogout').onclick=async()=>{await supabase.auth.signOut();showAdminState(null);orders=[];renderAdmin()};
+supabase.auth.onAuthStateChange((_event,session)=>{showAdminState(session)});
+$('#langBtn').onclick=()=>{lang=lang==='ar'?'en':'ar';document.documentElement.lang=lang;document.documentElement.dir=lang==='ar'?'rtl':'ltr';document.body.classList.toggle('en',lang==='en');$$('[data-ar]').forEach(el=>el.innerHTML=el.dataset[lang]);$('#langBtn').textContent=lang==='ar'?'EN':'عربي';products=products.map(p=>({...p,name:lang==='en'?(p.name_en||p.name_ar):p.name_ar}));renderProducts();renderCart()};
+$('#menuBtn').onclick=()=>$('#nav').classList.toggle('show');
+$('#searchBtn').onclick=()=>{const q=prompt('ابحث عن منتج');if(q){const found=products.filter(x=>(x.name_ar||'').toLowerCase().includes(q.toLowerCase())||(x.name_en||'').toLowerCase().includes(q.toLowerCase()));alert(found.length?found.map(x=>x.name_ar+' — '+money(x.price)).join('\n'):'لم يتم العثور على منتجات مطابقة')}};
+$('#allProducts').onclick=()=>{filter='all';$$('#filters button').forEach(x=>x.classList.toggle('active',x.dataset.filter==='all'));renderProducts()};
+if(location.hash==='#admin')openAdmin();document.addEventListener('keydown',e=>{if(e.ctrlKey&&e.shiftKey&&e.key.toLowerCase()==='a')openAdmin();if(e.key==='Escape')closeAll()});
+renderProducts();renderCart();loadPublicSettings();loadProducts();
